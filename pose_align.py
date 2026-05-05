@@ -6,6 +6,13 @@ import cv2
 import os
 import moviepy.video.io.ImageSequenceClip
 
+# PyTorch 2.6+ 에서 weights_only 기본값이 True로 바뀌어 체크포인트 로딩 실패하는 문제 해결
+_original_load = torch.load
+def _safe_load(*args, **kwargs):
+    kwargs['weights_only'] = False
+    return _original_load(*args, **kwargs)
+torch.load = _safe_load
+
 from pose.script.dwpose import DWposeDetector, draw_pose
 from pose.script.util import size_calculate, warpAffine_kps
 
@@ -245,6 +252,41 @@ def align_img(img, pose_ori, scales, detect_resolution, image_resolution):
 
 
 
+def pick_center_person(pose, frame_w, frame_h, prev_neck_xy=None):
+    """다인원 DWPose 결과에서 중앙(또는 이전 프레임과 가장 가까운) 한 명만 추출"""
+    bodies    = pose['bodies']
+    all_body  = bodies['candidate']   # shape: (N*18, 2) flat
+    subset    = bodies['subset']      # shape: (N, 18)
+    all_hands = pose['hands']
+    all_faces = pose['faces']
+    N = len(subset)
+    if N == 0:
+        return all_body[:18], all_hands[:2], all_faces[:1], None
+    best_idx, best_score = 0, float('inf')
+    for i in range(N):
+        neck = all_body[i*18 + 1]
+        if prev_neck_xy is not None:
+            dist = float(np.linalg.norm(neck - np.array(prev_neck_xy)))
+        else:
+            dist = float(np.linalg.norm(neck - np.array([0.5, 0.5])))
+        if dist < best_score:
+            best_score, best_idx = dist, i
+    body18 = all_body[best_idx*18:(best_idx+1)*18].copy()
+    neck_xy = tuple(body18[1].tolist())
+    h_start = best_idx * 2
+    if h_start + 1 < len(all_hands):
+        hands2 = all_hands[h_start:h_start+2]
+    else:
+        ncols = all_hands.shape[1] if len(all_hands) > 0 else 21
+        hands2 = np.zeros((2, ncols, 2))
+    if best_idx < len(all_faces):
+        faces1 = all_faces[best_idx:best_idx+1]
+    else:
+        ncols = all_faces.shape[1] if len(all_faces) > 0 else 68
+        faces1 = np.zeros((1, ncols, 2))
+    return body18, hands2, faces1, neck_xy
+
+
 def run_align_video_with_filterPose_translate_smooth(args):
 
     vidfn=args.vidfn
@@ -288,19 +330,47 @@ def run_align_video_with_filterPose_translate_smooth(args):
     max_frame = args.max_frame
     pose_list, video_frame_buffer, video_pose_buffer = [], [], []
 
+    # ── Pre-scan: 중앙값 기준 프레임 선택 + pick_center_person으로 단일 인물 추출 ──
+    print("[pose_align] 스케일 기준 프레임 탐색 중 (pre-scan)...")
+    video.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    sample_step = max(1, int(total_frame) // 20)
+    body_heights = []
+    scan_i = 0
+    prev_neck_prescan = None
+    while True:
+        ret, img_s = video.read()
+        if not ret or img_s is None or scan_i >= max_frame:
+            break
+        if scan_i >= skip_frames and (scan_i - skip_frames) % sample_step == 0:
+            _, pose_s = detector(img_s, args.detect_resolution, args.image_resolution,
+                                 output_type='cv2', return_pose_dict=True)
+            body_s, _, _, prev_neck_prescan = pick_center_person(pose_s, width, height, prev_neck_prescan)
+            hip_mid = (body_s[8] + body_s[11]) / 2
+            h = float(np.linalg.norm(body_s[1] - hip_mid))
+            if h > 0.01:
+                body_heights.append((scan_i, pose_s, prev_neck_prescan, h))
+        scan_i += 1
+    video.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
-    cap = cv2.VideoCapture('2.mp4')     # 读取视频
-    while cap.isOpened():               # 当视频被打开时：
-        ret, frame = cap.read()         # 读取视频，读取到的某一帧存储到frame，若是读取成功，ret为True，反之为False
-        if ret:                         # 若是读取成功
-            cv2.imshow('frame', frame)  # 显示读取到的这一帧画面
-            key = cv2.waitKey(25)       # 等待一段时间，并且检测键盘输入
-            if key == ord('q'):         # 若是键盘输入'q',则退出，释放视频
-                cap.release()           # 释放视频
-                break
-        else:
-            cap.release()
-    cv2.destroyAllWindows()             # 关闭所有窗口
+    if body_heights:
+        median_h = float(np.median([x[3] for x in body_heights]))
+        best = min(body_heights, key=lambda x: abs(x[3] - median_h))
+        _ref_frame_idx, pose_ref, _best_neck, _ = best
+        print(f"[pose_align] 기준 프레임: {_ref_frame_idx}번 (몸통높이 중앙값 {median_h:.4f})")
+    else:
+        video.set(cv2.CAP_PROP_POS_FRAMES, skip_frames)
+        _, img_fallback = video.read()
+        video.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        _, pose_ref = detector(img_fallback, args.detect_resolution, args.image_resolution,
+                               output_type='cv2', return_pose_dict=True)
+        print(f"[pose_align] 탐지 실패 → fallback 첫 프레임 사용")
+
+    body_1st_img, hands_1st_img, faces_1st_img, prev_neck_xy = pick_center_person(
+        pose_ref, width, height, None)
+
+
+
+
 
 
     for i in range(max_frame):
@@ -314,12 +384,9 @@ def run_align_video_with_filterPose_translate_smooth(args):
 
 
        
-        # estimate scale parameters by the 1st frame in the video
-        if i==skip_frames:
-            output_1st_img, pose_1st_img = detector(img, args.detect_resolution, args.image_resolution, output_type='cv2', return_pose_dict=True)
-            body_1st_img  = pose_1st_img['bodies']['candidate']
-            hands_1st_img = pose_1st_img['hands']
-            faces_1st_img = pose_1st_img['faces']
+        # scale parameters computed from median-representative frame (set before loop)
+        if i == skip_frames:
+            pass  # body_1st_img already set above via pick_center_person
 
             '''
             计算逻辑:
@@ -438,6 +505,12 @@ def run_align_video_with_filterPose_translate_smooth(args):
                 if np.isnan(v):
                     align_args[k]=1
 
+            # apply user scale_adjust multiplier
+            scale_adjust = getattr(args, 'scale_adjust', 1.0)
+            if scale_adjust != 1.0:
+                for k in align_args:
+                    align_args[k] = align_args[k] * scale_adjust
+
             # centre offset (the offset of key point 1)
             offset = body_ref_img[1] - body_1st_img[1]
         
@@ -534,6 +607,8 @@ def main():
     parser.add_argument('--vidfn', type=str, default="./assets/videos/0.mp4", help='Input video path')
     parser.add_argument('--outfn_align_pose_video', type=str, default=None, help='output path of the aligned video of the refer img')
     parser.add_argument('--outfn', type=str, default=None, help='Output path of the alignment visualization')
+    parser.add_argument('--scale_adjust', type=float, default=1.0,
+                        help='Global scale multiplier (>1=larger, <1=smaller). Useful when person appears too large/small.')
     args = parser.parse_args()
     
     if not os.path.exists("./assets/poses/align"):

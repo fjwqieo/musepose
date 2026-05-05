@@ -41,6 +41,10 @@ def parse_args():
     parser.add_argument("--fps",   type=int)
     
     parser.add_argument("--skip",  type=int,   default=1, help="frame sample rate = (skip+1)") 
+    parser.add_argument("--face_attn_scale", type=float, default=1.0,
+                        help="Cross-attention amplification for face region (1.0=off, 2.0=moderate, 3.0=strong)")
+    parser.add_argument("--face_bbox", type=int, nargs=4, default=None, metavar=('X1','Y1','X2','Y2'),
+                        help="Face bounding box in pixels (auto-detected from ref image if omitted)")
     args = parser.parse_args()
 
     print('Width:', args.W)
@@ -51,6 +55,9 @@ def parse_args():
     print('Classifier free guidance:', args.cfg)
     print('DDIM sampling steps :', args.steps)
     print("skip", args.skip)
+    if args.face_attn_scale > 1.0:
+        print(f'Face Attn Scale: {args.face_attn_scale}')
+        print(f'Face BBox (before auto-detect): {args.face_bbox}')
 
     return args
 
@@ -61,6 +68,49 @@ def scale_video(video,width,height):
     scaled_video = scaled_video.view(*video.shape[:2], scaled_video.shape[1], height, width)  # [batch, frames, channels, height, width]
     
     return scaled_video
+
+
+def _get_face_bbox(ref_image_pil, args):
+    """Detect face bounding box in the reference image. Returns [x1,y1,x2,y2] or None."""
+    if args.face_attn_scale <= 1.0:
+        return None  # skip detection entirely — hook won't be registered
+    if args.face_bbox is not None:
+        return args.face_bbox  # user provided explicit bbox
+    try:
+        import torch as _t
+        import sys as _sys
+        import cv2 as _cv2
+        import numpy as _np
+        _sys.path.insert(0, '/home/hss9103/MusePose')
+        from pose.script.dwpose import DWposeDetector
+        _orig = _t.load
+        def _safe(*a, **kw): kw['weights_only'] = False; return _orig(*a, **kw)
+        _t.load = _safe
+        dw = DWposeDetector(
+            det_config='./pose/config/yolox_l_8xb8-300e_coco.py',
+            det_ckpt='./pretrained_weights/dwpose/yolox_l_8x8_300e_coco.pth',
+            pose_config='./pose/config/dwpose-l_384x288.py',
+            pose_ckpt='./pretrained_weights/dwpose/dw-ll_ucoco_384.pth',
+            device='cuda' if _t.cuda.is_available() else 'cpu'
+        )
+        _t.load = _orig
+        img_np = _cv2.cvtColor(_np.array(ref_image_pil), _cv2.COLOR_RGB2BGR)
+        _, pose = dw(img_np, return_pose_dict=True)
+        if pose and 'faces' in pose and pose['faces'] is not None and len(pose['faces']) > 0:
+            pts = pose['faces'][0].astype(_np.float32)
+            H, W = img_np.shape[:2]
+            if pts.max() <= 1.01:
+                pts = pts * _np.array([W, H])
+            x,y,bw,bh = _cv2.boundingRect(pts.astype(_np.int32))
+            margin = 20
+            bbox = [max(0,x-margin), max(0,y-margin), min(W,x+bw+margin), min(H,y+bh+margin)]
+            print(f"[FaceAttn] Auto-detected face bbox: {bbox}")
+            return bbox
+    except Exception as e:
+        print(f"[FaceAttn] Face bbox detection failed: {e}, falling back to center crop")
+    # Fallback: use the centre 40% of the image as an approximate face region
+    W, H = ref_image_pil.size
+    return [int(W*0.3), int(H*0.1), int(W*0.7), int(H*0.6)]
 
 
 def main():
@@ -136,7 +186,8 @@ def main():
         ref_name = Path(ref_image_path).stem
         pose_name = Path(pose_video_path).stem.replace("_kps", "")
 
-        ref_image_pil = Image.open(ref_image_path).convert("RGB")
+        from PIL import Image, ImageOps
+        ref_image_pil = ImageOps.exif_transpose(Image.open(ref_image_path)).convert("RGB")
 
         pose_list = []
         pose_tensor_list = []
@@ -177,6 +228,11 @@ def main():
         pose_tensor = pose_tensor.transpose(0, 1)
         pose_tensor = pose_tensor.unsqueeze(0)
 
+        _bbox = _get_face_bbox(ref_image_pil, args)
+        if _bbox is not None:
+            W_orig, H_orig = ref_image_pil.size
+            _bbox = [int(_bbox[0]*width/W_orig), int(_bbox[1]*height/H_orig), int(_bbox[2]*width/W_orig), int(_bbox[3]*height/H_orig)]
+
         video = pipe(
             ref_image_pil,
             pose_list,
@@ -189,6 +245,8 @@ def main():
             context_frames=args.S,
             context_stride=1,
             context_overlap=args.O,
+            face_attn_scale=args.face_attn_scale,
+            face_bbox=_bbox,
         ).videos
 
 

@@ -155,11 +155,33 @@ class ReferenceAttentionControl:
                     modify_norm_hidden_states = torch.cat(
                         [norm_hidden_states] + bank_fea, dim=1
                     )
+                    custom_attention_mask = attention_mask
+                    if getattr(self, "face_attn_scale", 1.0) > 1.0 and getattr(self, "ref_face_bbox_px", None) is not None:
+                        import math
+                        scale = self.face_attn_scale
+                        px1, py1, px2, py2 = self.ref_face_bbox_px
+                        L_gen = norm_hidden_states.shape[1]
+                        L_ref = bank_fea[0].shape[1]
+                        hw = int(math.sqrt(L_ref))
+                        if hw * hw == L_ref:
+                            W_ref = getattr(self, "ref_image_size", (768, 768))[0]
+                            stride = W_ref / hw
+                            bx1, by1 = max(0, int(px1 / stride)), max(0, int(py1 / stride))
+                            bx2, by2 = min(hw, int(px2 / stride)), min(hw, int(py2 / stride))
+                            if bx2 > bx1 and by2 > by1:
+                                bias = torch.zeros((1, 1, 1, L_gen + len(bank_fea)*L_ref), device=norm_hidden_states.device, dtype=norm_hidden_states.dtype)
+                                rows = torch.arange(by1, by2, device=norm_hidden_states.device)
+                                cols = torch.arange(bx1, bx2, device=norm_hidden_states.device)
+                                idx = (rows.unsqueeze(1) * hw + cols.unsqueeze(0)).reshape(-1)
+                                for b_idx in range(len(bank_fea)):
+                                    bias[0, 0, 0, L_gen + b_idx * L_ref + idx] = math.log(scale)
+                                custom_attention_mask = bias if custom_attention_mask is None else custom_attention_mask + bias
+
                     hidden_states_uc = (
                         self.attn1(
                             norm_hidden_states,
                             encoder_hidden_states=modify_norm_hidden_states,
-                            attention_mask=attention_mask,
+                            attention_mask=custom_attention_mask,
                         )
                         + hidden_states
                     )

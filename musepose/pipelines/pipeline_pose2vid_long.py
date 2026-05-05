@@ -357,6 +357,8 @@ class Pose2VideoPipeline(DiffusionPipeline):
         context_overlap=4,
         context_batch_size=1,
         interpolation_factor=1,
+        face_attn_scale: float = 1.0,
+        face_bbox: Optional[List[int]] = None,
         **kwargs,
     ):
         # Default height and width to unet
@@ -402,6 +404,11 @@ class Pose2VideoPipeline(DiffusionPipeline):
             batch_size=batch_size,
             fusion_blocks="full",
         )
+        if face_attn_scale > 1.0 and face_bbox is not None:
+            reference_control_reader.face_attn_scale = face_attn_scale
+            reference_control_reader.ref_face_bbox_px = face_bbox
+            reference_control_reader.ref_image_size = (width, height)
+            print(f"[FaceAttn] Configured ReferenceAttentionControl with scale={face_attn_scale}, bbox={face_bbox}")
 
         num_channels_latents = self.denoising_unet.in_channels
         latents = self.prepare_latents(
